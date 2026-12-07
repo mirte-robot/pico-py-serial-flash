@@ -16,9 +16,17 @@ class PicoInfo:
 
 @dataclass
 class Protocol_RP2040:
-    MAX_SYNC_ATTEMPTS: int = 1
+    # The bootloader reads opcodes of 4 bytes. If it got some extra bytes
+    # earlier (e.g. a failed flash, or a command meant for the application),
+    # it is out of step: then a padding byte is sent before each next sync
+    # attempt, until it answers again.
+    MAX_SYNC_ATTEMPTS: int = 8
     has_sync: bool = False
     wait_time_before_read = 0.03  # seconds
+    # How long to wait for a full answer. Some commands take a while, e.g. SEAL
+    # calculates a CRC over the whole image.
+    sync_timeout = 0.3  # seconds
+    response_timeout = 5.0  # seconds
 
     Opcodes = {
         'Sync': bytes('SYNC', 'utf-8'),
@@ -36,19 +44,37 @@ class Protocol_RP2040:
         'ResponseErr': bytes('ERR!', 'utf-8')
     }
 
+    @staticmethod
+    def read_until(conn: serial.Serial, length: int, timeout: float, done=None) -> bytes:
+        # Read until length bytes arrived, done(data) is true, or the timeout
+        # passed. The port does not wait by itself (timeout=0).
+        data = bytes()
+        end = time.monotonic() + timeout
+        while len(data) < length and time.monotonic() < end:
+            data += conn.read(length - len(data))
+            if done is not None and done(data):
+                break
+            if len(data) < length:
+                time.sleep(0.001)
+        return data
+
     def read_bootloader_resp(self, conn: serial.Serial, response_len: int, exit_before_flash=True) -> (bytes, bytes):
-        # Do a small sleep because we need to wait for Pico to be able to respond.
-        time.sleep(self.wait_time_before_read)
-        debug("Start blocking code reponse length is hit. Resp_len: " + str(response_len))
-        all_bytes = conn.read(response_len)
-        err_byte = all_bytes.removeprefix(self.Opcodes["ResponseErr"][:])
+        # Wait for the full answer: how long it takes depends on the command.
+        debug("Start reading until the response length is hit. Resp_len: " + str(response_len))
+        err = self.Opcodes["ResponseErr"]
+        all_bytes = self.read_until(conn, response_len, self.response_timeout,
+                                    lambda data: data.startswith(err))
         data_bytes = bytes()
-        if len(err_byte) == response_len:
+        if all_bytes.startswith(err):
+            puts("The Pico answered with an error (" + str(all_bytes) + "). Please try again.")
+            exit_prog(exit_before_flash)
+        elif len(all_bytes) < response_len:
+            puts("No complete answer from the Pico within " + str(self.response_timeout) + " s (got "
+                 + str(all_bytes) + "). Please try again.")
+            exit_prog(exit_before_flash)
+        else:
             data_bytes = all_bytes.removeprefix((self.Opcodes["ResponseOK"][:]))
             debug("No error encoutered")
-        else:
-            puts("Error encoutered in RPi Pico! Please POR your Pico and try again.")
-            exit_prog(exit_before_flash)
 
         debug("Complete Buff: " + str(all_bytes))
         debug("Data buff: " + str(data_bytes))
@@ -56,37 +82,32 @@ class Protocol_RP2040:
         return all_bytes, data_bytes
 
     def sync_cmd(self, conn: serial.Serial) -> bool:
-        for i in range(1, self.MAX_SYNC_ATTEMPTS + 1):
-            # print(i)
-            response = bytes()
-            # debug(response)
-            try:
-                debug("Serial conn port used: " + str(conn.port))
-                # conn.flushInput()
-                # conn.flushOutput()
+        sync_response = self.Opcodes["ResponseSync"]
+        try:
+            debug("Serial conn port used: " + str(conn.port))
+            # Forget old answers, e.g. of an earlier flash that stopped.
+            conn.reset_input_buffer()
+            for attempt in range(self.MAX_SYNC_ATTEMPTS):
+                if attempt > 0:
+                    # Out of step: shift by one byte, then try again.
+                    conn.write(bytes(1))
                 debug("Starting sync command by sending: " + str(self.Opcodes["Sync"][:]))
                 conn.write(self.Opcodes["Sync"][:])
-
-                # Small sleep because else Python is too fast, and serial buffer will still be empty.
-                time.sleep(self.wait_time_before_read)
-                debug("Have send Sync command, start reading response")
-                while conn.inWaiting() > 0:
-                    data_byte = conn.read(conn.inWaiting())
-                    response += data_byte
-
-                debug("Whole response has arrived: " + str(response))
-                if response == self.Opcodes["ResponseSync"][:]:
+                response = self.read_until(conn, 64, self.sync_timeout,
+                                           lambda data: data.endswith(sync_response))
+                debug("Response to sync: " + str(response))
+                if response.endswith(sync_response):
+                    if attempt > 0:
+                        puts("The bootloader was out of step, synced again after " + str(attempt) + " padding bytes.")
                     puts("Found a Pico device who responded to sync.")
                     self.has_sync = True
                     return self.has_sync
-                else:
-                    puts("No Pico bootloader found that will respond to the sync command. Is your device connected "
-                         "and in bootloader?")
-                    exit_prog(True)
-                # debug("Response: " + str(response))
-            except serial.SerialTimeoutException:
-                puts("Serial timeout expired.")
-                exit_prog(True)
+            puts("No Pico bootloader found that will respond to the sync command. Is your device connected "
+                 "and in bootloader?")
+            exit_prog(True)
+        except serial.SerialTimeoutException:
+            puts("Serial timeout expired.")
+            exit_prog(True)
 
     def info_cmd(self, conn: serial.Serial) -> PicoInfo:
         expected_len = len(self.Opcodes['ResponseOK']) + (4 * 5)
